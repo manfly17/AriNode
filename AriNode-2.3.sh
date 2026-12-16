@@ -1218,14 +1218,29 @@ _install_arinode_impl() {
         return 1
     fi
     if [[ -f "$CONFIG" ]]; then
-        yellow "检测到已有 config.json；重新生成不会自动备份旧配置。需要保留旧配置时，请先手动备份。"
-        read -e -r -p "是否重新生成配置？[y/N]: " config_mode
-        if [[ "$config_mode" =~ ^[Yy]$ ]]; then
-            config_mode="new"
-        else
-            config_mode="keep"
-            yellow "保留现有 config.json；本次只更新/安装 AriNode 程序。"
-        fi
+        echo
+        yellow "检测到已有节点配置。"
+        echo "1. 保留现有配置，仅安装 / 更新 AriNode 程序"
+        echo "2. 重新生成节点配置（不会自动创建永久备份）"
+        read -e -r -p "请选择 [1]： " config_choice || return 1
+        config_choice="${config_choice:-1}"
+        case "$config_choice" in
+            1)
+                config_mode="keep"
+                yellow "已选择保留现有 config.json。"
+                ;;
+            2)
+                config_mode="new"
+                yellow "已选择重新生成配置；原配置仅用于本次事务回滚，不创建永久备份。"
+                ;;
+            *)
+                red "无效选择，请输入 1 或 2。"
+                return 1
+                ;;
+        esac
+    else
+        config_mode="new"
+        green "未检测到现有节点配置，将生成新配置。"
     fi
 
     staging="$(mktemp -d /var/tmp/arinode-release.XXXXXX)" || return 1
@@ -1408,7 +1423,7 @@ PY_ARCHIVE_EXTRACT
         blue "========== 选择运行内核 =========="
         echo "1. Sing-box"
         echo "2. Xray"
-        read -e -r -p "请选择内核 [1]：" core_choice
+        read -e -r -p "请选择运行内核 [1]： " core_choice
         core_choice="${core_choice:-1}"
         case "$core_choice" in
             1) core_type="sing"; green "已选择 Sing-box 内核。" ;;
@@ -1418,8 +1433,9 @@ PY_ARCHIVE_EXTRACT
 
         echo
         blue "========== 自定义 DNS 解锁 IP =========="
-        echo "支持当前选择的内核：Sing-box / Xray；若配置包含两种内核，将分别设置。"
-        read -e -r -p "是否启用自定义 DNS 解锁 IP？[Y/n]： " dns_choice || return 1
+        echo "新安装默认启用自定义 DNS。"
+        echo "直接回车将启用自定义 DNS，并采用默认地址 1.1.1.1。"
+        read -e -r -p "是否启用自定义 DNS？[Y/n]： " dns_choice || return 1
         dns_choice="${dns_choice:-y}"
         case "$dns_choice" in
             y|Y|yes|YES|Yes)
@@ -1812,6 +1828,17 @@ PY_MERGE_NODE_CERTS
     fi
 
 
+    echo
+    blue "========== 初始化完成 =========="
+    echo "配置文件：${CONFIG}"
+    echo "运行方式：systemd"
+    read -e -r -p "是否立即启动节点？[y/N]： " start_choice || return 1
+    if [[ "$start_choice" =~ ^[Yy]$ ]]; then
+        start_choice=yes
+    else
+        start_choice=no
+    fi
+
     # ---------------- 安全安装事务 ----------------
     local unit_file="/etc/systemd/system/${SERVICE}"
     local unit_tmp="${unit_file}.new.$$"
@@ -1914,6 +1941,15 @@ PY_MERGE_NODE_CERTS
         return 0
     }
 
+    # 替换正在运行的程序前先停止服务，避免旧进程继续运行。
+    if ((was_active)); then
+        if ! systemctl stop "$SERVICE"; then
+            red "无法停止当前 AriNode 服务，未替换程序或配置。"
+            rm -f -- "$arinode_tmp" "$anctl_tmp" "$config_tmp" "$unit_tmp"
+            return 1
+        fi
+    fi
+
     # 原子替换两个二进制。
     if mv -f -- "$arinode_tmp" "$ARINODE_BIN"; then
         replaced_arinode=1
@@ -1975,7 +2011,7 @@ UNIT
     fi
     rm -f -- "$config_tmp"
 
-    # 启动服务并验证 active 状态。
+    # 注册服务；只有用户确认后才启动并执行 active 状态检查。
     if ((tx_failed == 0)); then
         systemctl daemon-reload || tx_failed=1
         if ((tx_failed == 0)); then
@@ -1987,15 +2023,11 @@ UNIT
                 tx_failed=1
             fi
         fi
-        if ((tx_failed == 0)); then
-            if ((was_active)); then
-                systemctl restart "$SERVICE" || tx_failed=1
-            else
-                systemctl start "$SERVICE" || tx_failed=1
+        if ((tx_failed == 0)) && [[ "$start_choice" == yes ]]; then
+            systemctl start "$SERVICE" || tx_failed=1
+            if ((tx_failed == 0)) && ! systemctl is-active --quiet "$SERVICE"; then
+                tx_failed=1
             fi
-        fi
-        if ((tx_failed == 0)) && ! systemctl is-active --quiet "$SERVICE"; then
-            tx_failed=1
         fi
     fi
 
@@ -2043,10 +2075,15 @@ UNIT
     fi
 
     unset -f ari_tx_restore
-    green "安装事务及服务健康检查全部通过。"
+    if [[ "$start_choice" == yes ]]; then
+        green "安装事务及服务健康检查全部通过，AriNode 已启动。"
+    else
+        green "AriNode 程序及配置安装完成，服务保持停止状态。"
+        yellow "需要启动时，可通过主菜单 2 启动节点。"
+    fi
     # ---------------- 安全安装事务结束 ----------------
 
-    green "AriNode 服务已安装，接下来核对 DNS 设置。"
+    green "AriNode 已安装，接下来核对 DNS 设置。"
     echo "管理菜单命令：ari-node"
     echo "官方核心命令：arinode（保持不变）"
     echo "版本：${release_version}"
@@ -2057,7 +2094,11 @@ UNIT
     echo "systemd：${SERVICE}"
     if [[ -f "$CONFIG" && "$config_mode" == "new" ]]; then
         if [[ "$dns_choice" == "y" ]]; then
-            _dns_apply "$dns_ip" yes || { red "节点已安装，但默认自定义 DNS 应用失败。请检查 DNS 配置并通过菜单 9 重试。"; return 23; }
+            if [[ "$start_choice" == yes ]]; then
+                _dns_apply "$dns_ip" yes || { red "节点已安装，但默认自定义 DNS 应用失败。请检查 DNS 配置并通过菜单 9 重试。"; return 23; }
+            else
+                _dns_apply "$dns_ip" defer || { red "节点已安装，但默认自定义 DNS 应用失败。请检查 DNS 配置并通过菜单 9 重试。"; return 23; }
+            fi
         else
             yellow "已按选择跳过自定义 DNS。"
         fi
@@ -2707,11 +2748,14 @@ PY_DNS_APPLY
         return 1
     fi
     green "自定义 DNS 已保存。"
-    if [[ "${2:-no}" == yes ]] || confirm_yes_default_yes "是否立即重启节点使 DNS 设置生效？"; then
+    if [[ "${2:-no}" == defer ]]; then
+        rm -rf -- "$txn_dir"
+        yellow "DNS 配置已保存；按初始化启动选择，节点保持停止状态。启动节点时将加载新 DNS 配置。"
+    elif [[ "${2:-no}" == yes ]] || confirm_yes_default_yes "是否立即重启节点使 DNS 设置生效？"; then
         restart_with_transaction "$txn_dir" "$service_was_active" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"
     else
         rm -rf -- "$txn_dir"
-        yellow "已保存配置；请稍后重启 AriNode。"
+        yellow "DNS 配置已保存；节点未重启，请稍后手动重启使其生效。"
     fi
 }
 
@@ -3293,7 +3337,8 @@ _restore_backup() {
     read -r -p "请输入备份编号（输入 0 取消）： " choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入有效的数字编号。"; return 1; }
     choice=$((10#$choice))
-    ((choice==0)) && return 0
+    # 以独立返回码标记“用户主动取消”，避免上层菜单把取消误当作普通操作完成并再次 pause。
+    ((choice==0)) && return 2
     ((choice<=${#archives[@]})) || { red "备份编号超出范围。"; return 1; }
     archive="$BACKUP_DIR/${archives[$((choice-1))]}"
     [[ -f "$archive" && ! -L "$archive" ]] || { red "备份文件无效或已被替换。"; return 1; }
@@ -3464,7 +3509,17 @@ backup_menu() {
         case "$sub" in
             1) backup_all || red "备份失败。"; pause ;;
             2) list_backups; pause ;;
-            3) restore_backup || red "恢复失败。"; pause ;;
+            3)
+                if restore_backup; then
+                    pause
+                else
+                    restore_rc=$?
+                    if ((restore_rc != 2)); then
+                        red "恢复失败。"
+                        pause
+                    fi
+                fi
+                ;;
             0) return 0 ;;
             *) red "无效选择。"; pause ;;
         esac
@@ -3616,9 +3671,9 @@ main_menu() {
             6) logs_node || red "日志查看失败。"; pause ;;
             7) show_config || red "查看配置失败。"; pause ;;
             8) edit_config || red "编辑或校验配置失败。"; pause ;;
-            9) dns_menu || red "DNS 管理失败。"; pause ;;
-            10) advanced_menu || red "高级功能菜单异常退出。"; pause ;;
-            11) uninstall_menu || red "卸载菜单异常退出。"; [[ ! -f "$MANAGER_CONFIG" ]] && exit 0; pause ;;
+            9) dns_menu || { red "DNS 管理失败。"; pause; } ;;
+            10) advanced_menu || { red "高级功能菜单异常退出。"; pause; } ;;
+            11) uninstall_menu || { red "卸载菜单异常退出。"; pause; }; [[ ! -f "$MANAGER_CONFIG" ]] && exit 0 ;;
             0) exit 0 ;;
             *) red "无效选项。"; pause ;;
         esac
