@@ -3497,7 +3497,7 @@ advanced_menu() {
         echo "1. 版本与升级管理"
         echo "2. 备份与恢复管理"
         echo "3. 协议 / TLS / 证书检查"
-        echo "4. 后端专项功能"
+        echo "4. DSOM 动态 SOCKS5 出站状态 / 诊断"
         echo "0. 返回主菜单"
         read -r -p "请选择 [0-4]： " choice || return 1
         case "$choice" in
