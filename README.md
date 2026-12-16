@@ -10,7 +10,7 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/sys-clean-4.1.6.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/sys-clean-4.3.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
@@ -46,7 +46,7 @@ ari-node
 
 AriNode 会读取 Xboard 节点的 `Core` 字段，区分 Xray 和 Sing-box 内核，并根据节点协议、传输方式及 TLS 配置，检查协议兼容性和证书申请需求。
 
-[→ 协议兼容性说明←](https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/Xboard-%E5%8F%8C%E5%86%85%E6%A0%B8%E5%8D%8F%E8%AE%AE%E5%85%BC%E5%AE%B9%E6%80%A7%E8%AF%B4%E6%98%8E.md)
+[协议兼容性说明](https://github.com/manfly17/Xboard-Node/blob/dev/Xboard-%E5%8F%8C%E5%86%85%E6%A0%B8%E5%8D%8F%E8%AE%AE%E5%85%BC%E5%AE%B9%E6%80%A7%E8%AF%B4%E6%98%8E.md)
 
 ## HY1 和 VLESS 用户实时更新
 
