@@ -3409,7 +3409,7 @@ try:
 except Exception as e:
  print('备份包校验失败：'+str(e),file=sys.stderr); sys.exit(1)
 PY_TAR_CHECK
-    confirm_yes "恢复会覆盖当前 /etc/arinode；不创建永久自动备份，但会保留本次操作的临时回滚副本。确认继续？" || return 0
+    confirm_yes "恢复将覆盖当前 /etc/arinode，确认继续？" || return 0
 
     local restore_stage rollback_dir staged_config was_active=0 failed_config
     restore_stage="$(mktemp -d /etc/.arinode-restore.XXXXXX)" || { red "无法创建同文件系统的临时恢复目录。"; return 1; }
