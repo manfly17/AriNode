@@ -1177,6 +1177,42 @@ except Exception as exc:
 PY_TLS_SETUP
 }
 
+# 只把包含有效 Nodes 节点定义的 JSON 视为已初始化配置。
+# 空文件/空对象/空 Nodes 视为未配置；非空损坏配置不自动覆盖。
+arinode_config_state() {
+    python3 - "$CONFIG" <<'PY_ARINODE_CONFIG_STATE'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1])
+if not p.is_file() or p.stat().st_size == 0:
+    raise SystemExit(1)
+try:
+    data=json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(2)
+if not isinstance(data,dict) or not data:
+    raise SystemExit(1)
+nodes=data.get("Nodes")
+if nodes is None:
+    raise SystemExit(2)
+if not isinstance(nodes,list):
+    raise SystemExit(2)
+if not nodes:
+    raise SystemExit(1)
+for node in nodes:
+    if not isinstance(node,dict):
+        raise SystemExit(2)
+    opts=node.get("Options",node)
+    if not isinstance(opts,dict):
+        raise SystemExit(2)
+    if not opts.get("NodeID") or not opts.get("NodeType"):
+        raise SystemExit(2)
+cores=data.get("Cores",[])
+if cores is not None and not isinstance(cores,list):
+    raise SystemExit(2)
+raise SystemExit(0)
+PY_ARINODE_CONFIG_STATE
+}
+
 # -------------------- 安装 / 初始化 --------------------
 # 本管理脚本直接下载并校验 AriNode Release 二进制，不调用官方 install.sh，
 # 也不调用 anctl bash 官方交互向导。配置由本脚本收集参数，再调用 anctl init 生成。
@@ -1217,31 +1253,41 @@ _install_arinode_impl() {
         red "检测到 config.json 是符号链接，为避免覆盖外部文件，已停止安装。"
         return 1
     fi
-    if [[ -f "$CONFIG" ]]; then
-        echo
-        yellow "检测到已有节点配置。"
-        echo "1. 保留现有配置，仅安装 / 更新 AriNode 程序"
-        echo "2. 重新生成节点配置（不会自动创建永久备份）"
-        read -e -r -p "请选择 [1]： " config_choice || return 1
-        config_choice="${config_choice:-1}"
-        case "$config_choice" in
-            1)
-                config_mode="keep"
-                yellow "已选择保留现有 config.json。"
-                ;;
-            2)
-                config_mode="new"
-                yellow "已选择重新生成配置；原配置仅用于本次事务回滚，不创建永久备份。"
-                ;;
-            *)
-                red "无效选择，请输入 1 或 2。"
-                return 1
-                ;;
-        esac
-    else
-        config_mode="new"
-        green "未检测到现有节点配置，将生成新配置。"
-    fi
+    local config_state_rc=0
+    arinode_config_state || config_state_rc=$?
+    case "$config_state_rc" in
+        0)
+            echo
+            yellow "检测到有效的 AriNode 节点配置。"
+            echo "1. 保留现有配置，仅安装 / 更新 AriNode 程序"
+            echo "2. 重新生成节点配置"
+            read -e -r -p "请选择 [1]： " config_choice || return 1
+            config_choice="${config_choice:-1}"
+            case "$config_choice" in
+                1)
+                    config_mode="keep"
+                    yellow "已选择保留现有 config.json。"
+                    ;;
+                2)
+                    config_mode="new"
+                    yellow "已选择重新生成节点配置。"
+                    ;;
+                *)
+                    red "无效选择，请输入 1 或 2。"
+                    return 1
+                    ;;
+            esac
+            ;;
+        1)
+            config_mode="new"
+            green "当前没有有效节点配置，将进入新配置向导。"
+            ;;
+        *)
+            red "检测到 config.json 非空但格式或结构异常。为避免覆盖现有数据，已停止初始化。"
+            red "请先检查配置文件，或确认后手动移走该文件再重新初始化。"
+            return 1
+            ;;
+    esac
 
     staging="$(mktemp -d /var/tmp/arinode-release.XXXXXX)" || return 1
     # This implementation runs in a dedicated subshell; EXIT cleanup cannot
@@ -1829,15 +1875,11 @@ PY_MERGE_NODE_CERTS
 
 
     echo
-    blue "========== 初始化完成 =========="
+    blue "========== 初始化完成，正在启动节点 =========="
     echo "配置文件：${CONFIG}"
     echo "运行方式：systemd"
-    read -e -r -p "是否立即启动节点？[y/N]： " start_choice || return 1
-    if [[ "$start_choice" =~ ^[Yy]$ ]]; then
-        start_choice=yes
-    else
-        start_choice=no
-    fi
+    # 初始化完成后自动启动并执行健康检查；不再让用户重复确认。
+    start_choice=yes
 
     # ---------------- 安全安装事务 ----------------
     local unit_file="/etc/systemd/system/${SERVICE}"
@@ -3179,7 +3221,7 @@ _edit_config() {
     require_arinode || return 1
     [[ -f "$CONFIG" ]] || { red "配置文件不存在：$CONFIG"; return 1; }
     require_command python3 || return 1
-    yellow "编辑 config.json 不会自动备份；如需保留当前版本，请先使用高级功能中的手动备份。"
+    yellow "修改前建议先通过「备份与恢复管理」创建配置备份。"
     local editor="${EDITOR:-nano}" tmp="${CONFIG}.edit.$$" txn_dir was_active=0
     command -v "$editor" >/dev/null 2>&1 || editor=vi
     txn_dir="$(mktemp -d /run/arinode-config-txn.XXXXXX)" || { red "无法创建临时配置事务目录。"; return 1; }
@@ -3232,7 +3274,7 @@ version_upgrade_menu() {
         blue "========== 版本与升级管理 =========="
         "$ANCTL_BIN" version 2>/dev/null || true
         echo
-        echo "1. 检查远端版本 / 镜像"
+        echo "1. 检查官方后端版本"
         echo "2. 升级节点后端"
         echo "0. 返回高级功能"
         read -e -r -p "请选择 [0-2]： " choice
@@ -3253,7 +3295,7 @@ _cert_manager() {
     require_command python3 || return 1
     require_command sha256sum || return 1
     [[ -f "$CONFIG" ]] || { red "配置文件不存在：$CONFIG"; return 1; }
-    yellow "证书配置修改不会自动备份；如需保留当前配置，请先手动备份。"
+    yellow "修改证书配置前，建议先通过「备份与恢复管理」创建配置与证书备份。"
     local before after txn_dir was_active=0
     txn_dir="$(mktemp -d /run/arinode-cert-txn.XXXXXX)" || { red "无法创建临时证书事务目录。"; return 1; }
     chmod 700 "$txn_dir"
@@ -3299,7 +3341,7 @@ _upgrade_arinode() {
     yellow "AriNode 将通过官方 anctl 升级到最新正式版；本管理脚本不固定后端 Commit 或 Release。"
     echo "升级后只检查 arinode 与 anctl 是否来自同一版本；不会仅因版本号变化而阻止证书和 DNS 管理。"
     echo "若新后端实际改变配置格式、Panel API、协议、TLS 或 DNS 行为，再根据具体问题更新管理脚本。"
-    echo "升级不会自动创建永久备份；如需保留当前配置和证书，请先手动备份。"
+    echo "升级前建议通过「备份与恢复管理」创建配置与证书备份。"
     confirm_yes "确认升级 AriNode？" || return 0
     if ! "$ANCTL_BIN" upgrade; then
         red "AriNode 官方升级命令执行失败。"
@@ -3531,7 +3573,7 @@ dsom_menu() {
     while true; do
         echo
         blue "========== DSOM 动态 SOCKS5 出站 =========="
-        echo "1. 查看 DSOM 运行状态"
+        echo "1. 查看 DSOM 动态 SOCKS5 运行状态"
         echo "2. 诊断指定 SOCKS5 网关连通性"
         echo "0. 返回高级功能"
         echo "说明：当前 AriNode 源码提供状态查询和网关诊断；不在此菜单中创建或修改 SOCKS5 出站。"
@@ -3602,23 +3644,6 @@ _uninstall_arinode() {
     echo "备份仍保留：$BACKUP_DIR"
 }
 
-uninstall_menu() {
-    while true; do
-        echo
-        blue "========== 卸载选项 =========="
-        echo "1. 停止节点运行实例（保留程序、配置和手动备份）"
-        echo "2. 卸载节点程序（配置和备份默认保留）"
-        echo "0. 返回主菜单"
-        read -r -p "请选择 [0-2]： " choice || return 1
-        case "$choice" in
-            1) stop_node || red "节点停止失败。"; pause ;;
-            2) uninstall_arinode || red "卸载未完成。"; pause; [[ ! -f "$MANAGER_CONFIG" ]] && return 0 ;;
-            0) return 0 ;;
-            *) red "无效选择。"; pause ;;
-        esac
-    done
-}
-
 # -------------------- 菜单 --------------------
 show_menu() {
     clear 2>/dev/null || true
@@ -3629,13 +3654,18 @@ show_menu() {
     echo "程序目录：$BIN_DIR"
     echo "配置文件：$CONFIG"
     echo "备份目录：$BACKUP_DIR"
+    local cfg_rc=0
+    arinode_config_state >/dev/null 2>&1 || cfg_rc=$?
     if is_installed; then
-        green "安装状态：已安装"
+        if ((cfg_rc==0)); then green "安装状态：已安装 / 已配置"
+        elif ((cfg_rc==1)); then yellow "安装状态：已安装 / 待初始化"
+        else red "安装状态：已安装 / 配置异常"; fi
         printf '服务状态：'
         if systemctl is-active --quiet "$SERVICE"; then green "运行中"; else yellow "未运行"; fi
         printf '当前版本：'; "$ANCTL_BIN" version 2>/dev/null || echo "未知"
     else
         yellow "安装状态：未完整安装"
+        if ((cfg_rc==2)); then red "配置状态：config.json 格式或结构异常"; fi
     fi
     echo
     echo " 1. 安装 / 初始化节点"
@@ -3673,7 +3703,10 @@ main_menu() {
             8) edit_config || red "编辑或校验配置失败。"; pause ;;
             9) dns_menu || { red "DNS 管理失败。"; pause; } ;;
             10) advanced_menu || { red "高级功能菜单异常退出。"; pause; } ;;
-            11) uninstall_menu || { red "卸载菜单异常退出。"; pause; }; [[ ! -f "$MANAGER_CONFIG" ]] && exit 0 ;;
+            11)
+                uninstall_arinode || red "卸载未完成。"
+                [[ ! -f "$MANAGER_CONFIG" ]] && exit 0
+                ;;
             0) exit 0 ;;
             *) red "无效选项。"; pause ;;
         esac
