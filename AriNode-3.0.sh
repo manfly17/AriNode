@@ -28,11 +28,68 @@ CERT_DIR="${CONFIG_DIR}/certs"
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 
 # -------------------- 基础函数 --------------------
-green()  { printf '\033[32m%s\033[0m\n' "$*"; }
-yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
-red()    { printf '\033[31m%s\033[0m\n' "$*" >&2; }
-blue()   { printf '\033[36m%s\033[0m\n' "$*"; }
-pause()  { echo; read -e -r -p "按回车键继续..." _ || true; }
+# 仅用于终端显示，输入提示不插入颜色控制符。
+ui_tty() { [[ -t 1 && ${TERM:-} != dumb && -z ${NO_COLOR:-} ]]; }
+ui_text() {
+    if [[ -n "$1" ]] && ui_tty; then
+        printf '\033[%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+green()  { ui_text 32 "$*"; printf '\n'; }
+yellow() { ui_text 33 "$*"; printf '\n'; }
+red()    { { ui_text 31 "$*"; printf '\n'; } >&2; }
+blue()   { ui_text 36 "$*"; printf '\n'; }
+
+ui_heading() {
+    ui_text "1;${2:-36}" "  $1"
+    printf '\n'
+    ui_text "${2:-36}" '  ────────────────────────────────────'
+    printf '\n'
+}
+ui_field() {
+    printf '  %s  ' "$1"
+    ui_text "${3:-}" "$2"
+    printf '\n'
+}
+ui_item() {
+    local number tone="${3:-1;36}"
+    if [[ "$1" == 0 ]]; then tone=1; fi
+    printf -v number '  %2s.' "$1"
+    ui_text "$tone" "$number"
+    printf '  %s\n' "$2"
+}
+# 两个汉字或四个英文字符的标签，续行与正文对齐。
+ui_note() {
+    local tone="$1" line
+    ui_text "1;$tone" "  $2"
+    ui_text "$tone" "  $3"
+    printf '\n'
+    shift 3
+    for line in "$@"; do
+        ui_text "$tone" "        $line"
+        printf '\n'
+    done
+}
+ui_main_items() {
+    echo
+    ui_item 1 "安装 / 初始化节点"
+    ui_item 2 "启动节点"
+    ui_item 3 "停止节点"
+    ui_item 4 "重启节点"
+    ui_item 5 "查看运行状态"
+    ui_item 6 "查看实时日志"
+    echo
+    ui_item 7 "查看节点配置"
+    ui_item 8 "编辑节点配置"
+    ui_item 9 "自定义 DNS 解锁 IP"
+    ui_item 10 "高级功能"
+    ui_item 11 "卸载 $1"
+    ui_item 0 "退出"
+    echo
+}
+pause()  { echo; read -e -r -p "  按回车键继续…" _ || true; }
 
 require_root() {
     if [[ ${EUID} -ne 0 ]]; then
@@ -228,13 +285,13 @@ require_interactive_tty() {
 
 confirm_yes() {
     local prompt="$1" answer
-    read -e -r -p "$prompt [y/N]: " answer || return 1
+    read -e -r -p "  $prompt [y/N]： " answer || return 1
     [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
 confirm_yes_default_yes() {
     local prompt="$1" answer
-    read -e -r -p "$prompt [Y/n]: " answer || return 2
+    read -e -r -p "  $prompt [Y/n]： " answer || return 2
     case "$answer" in
         ""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
         [Nn]|[Nn][Oo]) return 1 ;;
@@ -314,7 +371,17 @@ configure_tls_certificates() {
     fi
     ARINODE_PANEL_TOKEN="${ARINODE_PANEL_TOKEN:-}" python3 -I - "$config_file" "$panel_url" "$mode" "$binary_path" "$backend_version" "${5:-}" <<'PY_TLS_SETUP'
 import copy, hashlib, ipaddress, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+def ui_tint(text, code):
+    if code and sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and not os.environ.get("NO_COLOR"):
+        return f"\033[{code}m{text}\033[0m"
+    return str(text)
 
+def ui_item(number, label):
+    print("  " + ui_tint(f"{number:>2}.", "1;36" if number else "1") + "  " + label)
+
+def ui_heading(label):
+    print(ui_tint("  " + label, "1;36"))
+    print(ui_tint("  ────────────────────────────────────", "36"))
 class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,req,fp,code,msg,headers,newurl):
   a,b=urllib.parse.urlsplit(req.full_url),urllib.parse.urlsplit(newurl)
@@ -1136,10 +1203,12 @@ def configure_one(node, data, info, cfg):
     node_id = int(node_field(node, 'NodeID', '?') or 0)
     protocol, label, need, server_name, verify_name, allow_insecure, panel_cert, panel_mode, transport, effective_core = info
     options = node_options(node)
-    print(f'\n节点 {node_id}：{label}；传输：{transport or "面板默认"}；TLS 证书：{"需要" if need else "不需要普通证书"}')
+    print(ui_tint(f'\n  节点 {node_id}  {label}', '1;36'))
+    print(f'  传输方式  {transport or "面板默认"}')
+    print('  TLS 证书  ' + ('需要' if need else '无需普通证书'))
     core_changed = False
     if effective_core != _resolve_node_core(node, cfg):
-        print('  提示：该节点的 XHTTP/splithttp 将按 AriNode Selector 规则使用 Xray。')
+        print(ui_tint('  提示  AriNode 将按 Selector 规则为 XHTTP/splithttp 使用 Xray。','36'))
         options['Core'] = effective_core
         cores = cfg.setdefault('Cores', [])
         if not any(isinstance(c, dict) and _core_type(c.get('Type')) == 'xray' for c in cores):
@@ -1162,14 +1231,14 @@ def configure_one(node, data, info, cfg):
     existing_mode = str(existing.get('CertMode') or existing.get('cert_mode') or 'auto').strip().lower()
     force_reconfigure = False
     if protocol == 'vmess' and existing_mode == 'self':
-        answer = ask(f'  节点 {node_id} 是 VMess，现有 CertConfig=self 与 Xboard 官方订阅的严格校验不兼容；是否改为受信任证书配置？[Y/n]: ', 'y')
+        answer = ask(f'  节点 {node_id} 使用 VMess。现有自签证书（CertConfig=self）\n  无法通过 Xboard 官方订阅的严格校验。\n  是否改为受信任证书配置？[Y/n]： ', 'y')
         if answer.lower() not in ('y', 'yes'):
             raise RuntimeError(f'节点 {node_id} 保留 CertConfig=self 会导致 VMess 客户端证书校验失败；已停止。')
         print('  已选择替换不兼容的 VMess self 证书配置。')
         force_reconfigure = True
     if not force_reconfigure and existing_mode in ('file', 'http', 'dns', 'self'):
-        prompt = (f'  检测到已有本地证书模式 {existing_mode}，首次初始化也可以重新配置；是否重新配置？[y/N]: '
-                  if run_mode == 'initial' else f'  已有本地证书模式 {existing_mode}，是否重新配置？[y/N]: ')
+        prompt = (f'  已有本地证书模式 {existing_mode}，首次初始化可保留。\n  是否重新配置？[y/N]： '
+                  if run_mode == 'initial' else f'  已有本地证书模式 {existing_mode}，是否重新配置？[y/N]： ')
         if ask(prompt, 'n').lower() not in ('y', 'yes'):
             existing_domain = str(existing.get('CertDomain') or existing.get('cert_domain') or '').strip()
             expected_name = verify_name or server_name
@@ -1220,28 +1289,30 @@ def configure_one(node, data, info, cfg):
         if run_mode == 'initial':
             print('  首次初始化检测到 CertConfig=auto 且面板允许自签；保留 AriNode auto 模式。')
             return core_changed
-        if ask('  当前本地 CertConfig=auto，面板允许自签；是否改为显式证书？[y/N]: ', 'n').lower() not in ('y', 'yes'):
+        if ask('  当前为 auto 模式，面板允许自签。\n  是否改为显式证书？[y/N]： ', 'n').lower() not in ('y', 'yes'):
             print('  保留 AriNode auto 自签模式。')
             return core_changed
 
     default_domain = verify_name or server_name
     if server_name:
-        print('  面板 SNI：' + server_name)
+        print('  面板 SNI  ' + server_name)
     elif default_domain:
         print('  面板未设置 SNI，当前节点提供的校验名称为 ' + default_domain)
     if not allow_insecure:
-        print('  面板未允许跳过证书校验；必须配置受信任证书，否则节点可能无法启动。')
+        print(ui_tint('  注意  面板要求验证证书。请使用受信任的证书，\n        否则节点可能无法启动。','33'))
         choices = '1-4'
     else:
-        print('  面板允许跳过证书校验；也可选择 0 保留 AriNode auto 自签模式。')
+        print(ui_tint('  提示  面板允许跳过校验，可选 0 保留 auto 自签模式。','36'))
         choices = '0-4'
-    print('  证书方式：')
-    print('    1. HTTP-01 自动申请（域名需解析到本机；公网 TCP 80 必须可访问且未被其他服务占用）')
-    print('    2. DNS-01 自动申请（无需开放 80 端口；需要 DNS Provider API 凭据）')
-    print('    3. 自签名证书（客户端必须允许/信任自签）')
-    print('    4. 使用已有证书和私钥文件')
+    ui_heading("证书方式")
+    ui_item(1, "HTTP-01 自动申请")
+    print(ui_tint("       域名须指向本机，公网 TCP 80 可达且空闲。", "36"))
+    ui_item(2, "DNS-01 自动申请")
+    print(ui_tint("       需要 DNS 服务商的 API 凭据，无需开放 80 端口。", "36"))
+    ui_item(3, "自签名证书（客户端需允许或信任自签）")
+    ui_item(4, "使用已有证书和私钥文件")
     if allow_insecure:
-        print('    0. 保留 auto（由 AriNode 按面板 allow_insecure 自动自签）')
+        ui_item(0, "保留 auto，由 AriNode 自动自签")
     while True:
         choice = ask('  请选择 [1]：', '1')
         if choice in ('1', '2') and server_name and is_ip_name(default_domain):
@@ -1330,7 +1401,10 @@ def configure_one(node, data, info, cfg):
             print("  域名或端口预检未完成，请在申请前核对。",file=sys.stderr)
     elif choice == '2':
         email = ask('  证书通知邮箱（可留空）：', '')
-        print('  DNS 服务商：1. Cloudflare  2. AliDNS  3. 其他服务商（手动输入环境变量）')
+        ui_heading("DNS 服务商")
+        ui_item(1, "Cloudflare")
+        ui_item(2, "AliDNS")
+        ui_item(3, "其他服务商（手动输入环境变量）")
         provider_choice = ask('  请选择 [1]：', '1')
         if provider_choice == '1':
             provider = 'cloudflare'
@@ -1489,7 +1563,8 @@ def main():
 
     if changed:
         save_config(cfg)
-        print('\nTLS/证书配置已保存。ACME HTTP-01/DNS-01 证书将在 AriNode 启动时申请并由 AriNode 管理续期。')
+        print(ui_tint('\n  TLS 与证书配置已保存。','32'))
+        print('  如选择 HTTP-01 或 DNS-01，AriNode 将在启动时申请证书并管理续期。')
     else:
         print('\n所有节点的证书配置均已保留或无需普通 TLS 证书。')
     print(f'已检查节点：{checked}')
@@ -1887,9 +1962,9 @@ _install_arinode_impl() {
     asset="arinode-linux-${arch}.tar.gz"
 
     echo
-    blue "========== AriNode 安装 / 初始化 =========="
-    echo "本脚本直接下载官方 Release 二进制并校验 SHA256。"
-    echo "不会运行官方 install.sh，也不会进入 anctl bash 官方交互菜单。"
+    ui_heading "AriNode 安装 / 初始化"
+    ui_note 36 "来源" "从官方 Release 下载程序并校验 SHA256。" \
+                     "不运行 install.sh，也不进入 anctl 交互菜单。"
     echo
 
     ensure_safe_directory "$BACKUP_DIR" || return 1
@@ -1913,10 +1988,11 @@ _install_arinode_impl() {
     case "$config_state_rc" in
         0)
             echo
-            yellow "检测到有效的 AriNode 节点配置。"
-            echo "1. 保留现有配置，仅安装 / 更新 AriNode 程序"
-            echo "2. 重新生成节点配置"
-            read -e -r -p "请选择 [1]： " config_choice || return 1
+            ui_heading "检测到有效的节点配置"
+            ui_item 1 "保留现有配置，仅安装或更新 AriNode"
+            ui_item 2 "重新生成节点配置"
+            echo
+            read -e -r -p "  请选择 [1]： " config_choice || return 1
             config_choice="${config_choice:-1}"
             case "$config_choice" in
                 1)
@@ -1945,7 +2021,7 @@ _install_arinode_impl() {
     esac
 
 
-    blue "正在查询 AriNode GitHub 最新正式 Release……"
+    blue "  正在查询 AriNode 最新正式版……"
     release_api_json="${staging}/latest-release.json"
     curl -q --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 45 --max-filesize 4194304 \
         --proto '=https' --proto-redir '=https' \
@@ -2122,10 +2198,11 @@ PY_ARCHIVE_EXTRACT
     if [[ "$config_mode" == "new" ]]; then
 
         echo
-        blue "========== 选择运行内核 =========="
-        echo "1. Sing-box"
-        echo "2. Xray"
-        read -e -r -p "请选择运行内核 [1]： " core_choice || return 1
+        ui_heading "选择运行内核"
+        ui_item 1 "Sing-box"
+        ui_item 2 "Xray"
+        echo
+        read -e -r -p "  请选择运行内核 [1]： " core_choice || return 1
         core_choice="${core_choice:-1}"
         case "$core_choice" in
             1) core_type="sing"; green "已选择 Sing-box 内核。" ;;
@@ -2134,15 +2211,16 @@ PY_ARCHIVE_EXTRACT
         esac
 
         echo
-        blue "========== 自定义 DNS 解锁 IP =========="
-        echo "新装默认启用自定义 DNS，默认地址为 1.1.1.1。"
-        echo "回车启用，下一步可确认或修改地址。输入 n 使用系统 DNS。"
-        read -e -r -p "是否启用自定义 DNS？[Y/n]： " dns_choice || return 1
+        ui_heading "自定义 DNS 解锁 IP"
+        ui_note 36 "默认" "新装默认启用自定义 DNS，地址为 1.1.1.1。" \
+                         "回车后可修改地址，输入 n 使用系统 DNS。"
+        echo
+        read -e -r -p "  是否启用自定义 DNS？[Y/n]： " dns_choice || return 1
         dns_choice="${dns_choice:-y}"
         case "$dns_choice" in
             [Yy]|[Yy][Ee][Ss])
                 dns_choice="y"
-                read -e -r -p "请输入 DNS 解锁 IP [1.1.1.1]： " dns_ip || return 1
+                read -e -r -p "  请输入 DNS 解锁 IP [1.1.1.1]： " dns_ip || return 1
                 dns_ip="${dns_ip:-1.1.1.1}"
                 python3 -I - "$dns_ip" <<'PY_DNS_IP_CHECK' || return 1
 import ipaddress,sys
@@ -2160,8 +2238,8 @@ PY_DNS_IP_CHECK
         esac
 
         echo
-        blue "========== Xboard 面板及节点配置 =========="
-        read -e -r -p "请输入面板地址：" panel_url || return 1
+        ui_heading "Xboard 面板及节点配置"
+        read -e -r -p "  请输入面板地址：" panel_url || return 1
         [[ -n "$panel_url" ]] || { red "面板地址不能为空。"; return 1; }
         [[ "$panel_url" =~ ^https?://[^[:space:]]+$ ]] || {
             red "面板地址格式无效，必须以 http:// 或 https:// 开头。"; return 1;
@@ -2174,10 +2252,10 @@ try:
 except ValueError: sys.exit("面板地址无效")
 PY_PANEL_URL
         while [[ "$panel_url" == */ ]]; do panel_url="${panel_url%/}"; done
-        read -e -r -p "请输入面板 Token：" panel_token || return 1
+        read -e -r -p "  请输入面板 Token：" panel_token || return 1
         echo
         [[ -n "$panel_token" ]] || { red "面板 Token 不能为空，已取消配置生成。"; return 1; }
-        read -e -r -p "请输入节点数量 [1]： " node_count || return 1
+        read -e -r -p "  请输入节点数量 [1]： " node_count || return 1
         node_count="${node_count:-1}"
         [[ "$node_count" =~ ^[1-9][0-9]?$ ]] && ((node_count <= 30)) || {
             red "节点数量必须是 1–30 之间的整数。"; return 1;
@@ -2185,7 +2263,7 @@ PY_PANEL_URL
 
         local -A seen_node_ids=()
         for ((node_index=1; node_index<=node_count; node_index++)); do
-            read -e -r -p "请输入第 ${node_index} 个节点 ID：" node_id || return 1
+            read -e -r -p "  请输入第 ${node_index} 个节点 ID：" node_id || return 1
             [[ "$node_id" =~ ^[1-9][0-9]{0,18}$ ]] && { [[ ${#node_id} -lt 19 ]] || [[ "$node_id" < 9223372036854775808 ]]; } || { red "节点 ID 必须是正整数。"; return 1; }
             [[ -z "${seen_node_ids[$node_id]+x}" ]] || { red "节点 ID ${node_id} 重复，请重新执行配置。"; return 1; }
             seen_node_ids[$node_id]=1
@@ -2307,7 +2385,7 @@ PY_NODE_QUERY
             # 完成后才会进入下一轮，提示输入下一个节点 ID。
             local node_config_stage="${staging}/node-${node_id}.json"
             local -a node_init_args=(--node "${node_protocol}:${node_id}")
-            blue "正在生成节点 ${node_id} 的临时配置，以便立即处理该节点证书……"
+            blue "  正在生成节点 ${node_id} 的临时配置……"
             if ! ARINODE_PANEL_TOKEN="$panel_token" timeout --foreground --kill-after=5s 180s "${staging}/anctl" init \
                 --core "$core_type" --panel "$panel_url" "${node_init_args[@]}" --output "$node_config_stage"; then
                 red "节点 ${node_id} 的临时配置生成失败，已停止；正式配置和服务未修改。"
@@ -2316,7 +2394,7 @@ PY_NODE_QUERY
             [[ -s "$node_config_stage" ]] || { red "节点 ${node_id} 没有生成临时配置。"; return 1; }
             arinode_config_state "$node_config_stage" || { red "节点临时配置结构异常。"; return 1; }
             echo
-            blue "========== 立即处理节点 ${node_id} 的 TLS / 证书 =========="
+            ui_heading "节点 ${node_id} 的 TLS 与证书"
             if ! ARI_CERT_CREATED_LIST="$staging/cert-created" ARINODE_PANEL_TOKEN="$panel_token" configure_tls_certificates "$node_config_stage" "$panel_url" initial "${staging}/arinode" "$staging/listeners.json"; then
                 red "节点 ${node_id} 的 TLS / 证书配置未完成；已停止，不会进入下一个节点。"
                 return 1
@@ -2325,7 +2403,7 @@ PY_NODE_QUERY
 
 
         config_stage="${staging}/config.json"
-        blue "正在由 AriNode CLI 生成 config.json（不是运行官方安装脚本）……"
+        blue "  正在通过 AriNode CLI 生成 config.json……"
         if ! ARINODE_PANEL_TOKEN="$panel_token" timeout --foreground --kill-after=5s 180s "${staging}/anctl" init \
             --core "$core_type" --panel "$panel_url" "${init_args[@]}" --output "$config_stage"; then
             red "anctl init 配置生成失败。旧配置未修改，服务未重启。"
@@ -2478,9 +2556,9 @@ PY_MERGE_NODE_CERTS
         check_local_references "$CONFIG" "$CONFIG_DIR" || return 1
     fi
     echo
-    blue "========== 初始化完成，正在启动节点 =========="
-    echo "配置文件：${CONFIG}"
-    echo "运行方式：systemd"
+    ui_heading "初始化完成，正在启动节点"
+    ui_field "配置文件" "${CONFIG}"
+    ui_field "运行方式" "systemd"
     # 初始化完成后自动启动并执行健康检查；不再让用户重复确认。
 
     # ---------------- 安全安装事务 ----------------
@@ -2749,14 +2827,14 @@ UNIT
     # ---------------- 安全安装事务结束 ----------------
 
     green "AriNode 已安装，服务及节点状态检查通过。"
-    echo "管理菜单命令：ari-node"
-    echo "官方核心命令：arinode（保持不变）"
-    echo "版本：${release_version}"
-    echo "二进制：${ARINODE_BIN}"
-    echo "管理 CLI：${ANCTL_BIN}"
-    echo "运行内核：${core_type:-保留现有配置}"
-    echo "配置文件：${CONFIG}"
-    echo "systemd：${SERVICE}"
+    ui_field "管理命令" "ari-node"
+    ui_field "核心命令" "arinode"
+    ui_field "后端版本" "${release_version}"
+    ui_field "主程序  " "${ARINODE_BIN}"
+    ui_field "管理程序" "${ANCTL_BIN}"
+    ui_field "运行内核" "${core_type:-保留现有配置}"
+    ui_field "配置文件" "${CONFIG}"
+    ui_field "系统服务" "${SERVICE}"
     if [[ "$config_mode" == new && "$dns_choice" != y ]]; then
         yellow "已按选择跳过自定义 DNS。"
     fi
@@ -3077,14 +3155,19 @@ restart_with_transaction() {
 dns_status() {
     [[ -f "$CONFIG" ]] || { yellow "尚未找到 config.json：$CONFIG"; return 1; }
     python3 -I - "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META" <<'PY_DNS_STATUS'
-import json,pathlib,sys
+import json,os,pathlib,sys
+
+def ui_tint(text, code):
+    if code and sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and not os.environ.get("NO_COLOR"):
+        return f"\033[{code}m{text}\033[0m"
+    return str(text)
 def unique_dns_fields(pairs):
     fields=dict(pairs)
     if len(fields)!=len(pairs): raise SystemExit("DNS 相关 JSON 存在重复字段，请先核对文件。")
     return fields
 cfgp,singp,xrayp,metap=map(pathlib.Path,sys.argv[1:])
 try: cfg=json.loads(cfgp.read_text(encoding='utf-8'),object_pairs_hook=unique_dns_fields)
-except Exception as e: print('config.json 读取失败：'+str(e)); sys.exit(1)
+except Exception as e: print(ui_tint('  config.json 读取失败：'+str(e),'31')); sys.exit(1)
 cores=cfg.get('Cores') or []; nodes=cfg.get('Nodes') or []
 def norm(v):
  v=str(v or '').strip().lower(); return 'sing' if v in ('','sing','singbox','sing-box') else v
@@ -3105,18 +3188,17 @@ sing=[c for c in cores if isinstance(c,dict) and norm(c.get('Type'))=='sing']
 xray=[c for c in cores if isinstance(c,dict) and norm(c.get('Type'))=='xray']
 if 'sing' in used_types and not sing: sing=[{}]
 if 'xray' in used_types and not xray: xray=[{}]
-print('以下为本地 Core 配置，XHTTP 实际内核在设置时按面板重新判断。')
-print('Sing-box 核心：'+('已检测到' if sing else '未检测到'))
-print('Xray 核心：'+('已检测到' if xray else '未检测到'))
+print('  Sing-box  ' + (ui_tint('已检测到', '32') if sing else '未检测到'))
+print('  Xray      ' + (ui_tint('已检测到', '32') if xray else '未检测到'))
 if metap.exists():
  try: meta=json.loads(metap.read_text(encoding='utf-8'),object_pairs_hook=unique_dns_fields)
- except Exception as e: print('DNS 元数据损坏：'+str(e)); sys.exit(1)
+ except Exception as e: print(ui_tint('  DNS 元数据损坏：'+str(e),'31')); sys.exit(1)
  if not isinstance(meta,dict): sys.exit('DNS 元数据格式错误。')
  if meta.get('version') in (1,2):
-  print('旧版 Sing-box DNS，修改或停用时将自动迁移。')
+  print(ui_tint('  旧版 Sing-box DNS 将在修改或停用时自动迁移。','33'))
   try:
    servers=json.loads(singp.read_text(),object_pairs_hook=unique_dns_fields)['dns']['servers']
-   print('当前 DNS IP：'+next(str(s.get('address') or s.get('server')) for s in servers if s.get('tag')=='unlock-dns'))
+   print('  当前地址  '+next(str(s.get('address') or s.get('server')) for s in servers if s.get('tag')=='unlock-dns'))
   except Exception: sys.exit('无法读取旧版 DNS 文件。')
   sys.exit(0)
  if meta.get('version')!=3 or not isinstance(meta.get('managed'),dict) or not isinstance(meta.get('nodes'),dict): sys.exit('DNS 元数据结构异常。')
@@ -3124,15 +3206,15 @@ if metap.exists():
  if state not in ('enabled','disabled'): sys.exit('DNS 管理状态异常。')
  invalid=False
  if state=='enabled' and any(isinstance(r,dict) and r.get('layout')!='flat' for r in (meta.get('nodes') or {}).values()):
-  print('警告：旧版 Xray DNS 字段可能未生效，请重新设置 DNS 并重启。'); invalid=True
+  print(ui_tint('  注意  旧版 Xray DNS 可能未生效，请重新设置并重启。','33')); invalid=True
  for key,group,field,target in [('sing',sing,'OriginalPath',singp),('xray',xray,'DnsConfigPath',xrayp)]:
   if (meta.get('managed') or {}).get(key) and (not target.is_file() or not any(c.get(field)==str(target) for c in group)):
-   print('警告：'+key+' DNS 文件或 Core 引用与记录不符，请重新核对菜单 9。'); invalid=True
- print('DNS 文件管理记录（未验证实际流量）：'+('已启用默认自定义 DNS' if state=='enabled' else '默认自定义 DNS 已停用，保留专用分流'))
- if meta.get('ip') and state=='enabled': print('当前 DNS 解锁 IP：'+str(meta['ip']))
- elif meta.get('ip') and state=='disabled': print('上次使用的 DNS IP：'+str(meta['ip']))
- if meta.get('managed',{}).get('sing'): print('Sing-box 配置：'+str(singp))
- if meta.get('managed',{}).get('xray'): print('Xray 配置：'+str(xrayp))
+   print(ui_tint('  注意  '+key+' DNS 文件或内核引用与记录不符，请核对菜单 9。','33')); invalid=True
+ print('  DNS 配置  '+(ui_tint('已启用自定义 DNS','32') if state=='enabled' else '已停用自定义 DNS，保留专用分流'))
+ if meta.get('ip') and state=='enabled': print('  当前地址  '+ui_tint(meta['ip'],'1'))
+ elif meta.get('ip') and state=='disabled': print('  上次地址  '+str(meta['ip']))
+ if meta.get('managed',{}).get('sing'): print('  配置文件  '+str(singp))
+ if meta.get('managed',{}).get('xray'): print('  配置文件  '+str(xrayp))
  import ipaddress,urllib.parse
  try:
   if not any(meta['managed'].get(k) for k in ('sing','xray')): raise ValueError('缺少 DNS Core 管理记录')
@@ -3175,12 +3257,12 @@ if metap.exists():
      if ident==stable: matches.append(n)
     if len(matches)!=1 or opts_of(matches[0]).get('EnableDNS') is not True or opts_of(matches[0]).get('DNSType')!='UseIP': raise ValueError('Xray 节点 DNS 字段不一致')
  except Exception as exc:
-  print('DNS 文件与管理记录不一致：'+str(exc)); invalid=True
+  print(ui_tint('  DNS 文件与管理记录不一致：'+str(exc),'31')); invalid=True
  if invalid: sys.exit(1)
 else:
- print('DNS 管理状态：尚未由本脚本配置')
- for c in sing: print('Sing-box OriginalPath：'+str(c.get('OriginalPath') or '未设置（内核默认）'))
- for c in xray: print('Xray DnsConfigPath：'+str(c.get('DnsConfigPath') or '未设置（内核默认）'))
+ print('  DNS 配置  '+ui_tint('尚未由本脚本配置','33'))
+ for c in sing: print('  Sing-box OriginalPath  '+str(c.get('OriginalPath') or '未设置（内核默认）'))
+ for c in xray: print('  Xray DnsConfigPath     '+str(c.get('DnsConfigPath') or '未设置（内核默认）'))
 PY_DNS_STATUS
 }
 
@@ -3201,9 +3283,9 @@ PY_DNS_CURRENT
 )"
     fi
     echo
-    echo "支持 Sing-box 和 Xray；自动识别 config.json 中实际使用的内核。"
+    ui_note 36 "说明" "根据 config.json 自动识别 Sing-box 和 Xray。"
     if [[ -z "$dns_ip" ]]; then
-        read -e -r -p "请输入 DNS 解锁 IP [${current}]: " dns_ip || return 1
+        read -e -r -p "  请输入 DNS 解锁 IP [${current}]： " dns_ip || return 1
         dns_ip="${dns_ip:-$current}"
     fi
     txn_dir="$(mktemp -d /run/arinode-dns-txn.XXXXXX)" || { red "无法创建临时 DNS 事务目录。"; return 1; }
@@ -3673,11 +3755,11 @@ if sing_idx: atomic_json(singp,sing_base)
 if xray_nodes: atomic_json(xrayp,xray_base)
 atomic_json(cfgp,cfg)
 atomic_json(metap,meta)
-print('本次自定义 DNS 地址为 '+ip)
-if sing_idx: print(f'Sing-box：已设置 {len(sing_idx)} 个实际使用的 Core，OriginalPath={runtime_path(singp)}')
-if xray_nodes: print(f'Xray：已设置 {len(xray_idx)} 个实际使用的 Core、{len(xray_nodes)} 个节点，DnsConfigPath={runtime_path(xrayp)}，EnableDNS=true，DNSType=UseIP')
-if xray_nodes: print('已核对面板 DNS 路由；这里只确认配置写入，实际解析需重启后验证。')
-print('保留 Sing-box DNS rules 和 Xray 域名专用 DNS servers；原始 DNS 源文件未覆盖。')
+print('  自定义 DNS  '+ip)
+if sing_idx: print(f'  Sing-box    已设置 {len(sing_idx)} 个在用内核\n              OriginalPath={runtime_path(singp)}')
+if xray_nodes: print(f'  Xray        已设置 {len(xray_idx)} 个在用内核、{len(xray_nodes)} 个节点\n              DnsConfigPath={runtime_path(xrayp)}\n              EnableDNS=true，DNSType=UseIP')
+if xray_nodes: print('  已核对面板 DNS 路由，实际解析需在重启后验证。')
+print('  保留 Sing-box DNS 规则和 Xray 域名专用 DNS 服务器。\n  原始 DNS 文件未覆盖。')
 PY_DNS_APPLY
     then
         if ! restore_arinode_transaction "$txn_dir" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"; then
@@ -3706,7 +3788,8 @@ finish_dns_change() {
     case "$answer" in
         0) restart_with_transaction "$dir" "$was_active" "${paths[@]}" ;;
         1) rm -rf -- "$dir"
-           yellow "DNS 配置已保存，节点未重启。请稍后重启，届时无本次临时回滚快照。" ;;
+           ui_note 33 "待办" "DNS 配置已保存，请稍后重启节点。" \
+                        "重启时将无法使用本次临时快照回滚。" ;;
         *) trap '' INT TERM HUP
            if restore_arinode_transaction "$dir" "${paths[@]}"; then
                rm -rf -- "$dir"
@@ -3726,7 +3809,7 @@ _dns_disable() {
     check_backend_version || return 1
     [[ -f "$CONFIG" ]] || { red "找不到配置文件：$CONFIG"; return 1; }
     [[ -f "$DNS_META" ]] || { yellow "当前没有本脚本管理的自定义 DNS；未修改配置。"; return 0; }
-    confirm_yes "确认停用当前节点使用的自定义 DNS，并切换到系统 DNS（/etc/resolv.conf）？" || return 0
+    confirm_yes "确认停用自定义 DNS，改用系统 DNS（/etc/resolv.conf）？" || return 0
     local txn_dir service_was_active=0
     txn_dir="$(mktemp -d /run/arinode-dns-txn.XXXXXX)" || { red "无法创建临时 DNS 事务目录。"; return 1; }
     chmod 700 "$txn_dir" || { rm -rf -- "$txn_dir"; return 1; }
@@ -4055,11 +4138,11 @@ try:
  atomic_json(metap,meta)
 except Exception as exc:
  raise SystemExit('DNS 停用失败：'+str(exc))
-print('脚本管理的自定义 DNS 解锁 IP 已停用。')
-if meta.get('managed',{}).get('sing'): print('Sing-box：type=local、prefer_go=true，使用 Go 系统解析器读取系统 DNS 配置（通常为 /etc/resolv.conf）。')
-if meta.get('managed',{}).get('xray'): print('Xray：全局 DNS 默认服务器已切换为 localhost；节点的 EnableDNS / DNSType 已恢复为设置自定义 DNS 前的原值。保留域名专用 DNS servers。')
+print('  已停用脚本管理的自定义 DNS 解锁 IP。')
+if meta.get('managed',{}).get('sing'): print('  Sing-box  type=local，prefer_go=true\n            Go 解析器读取系统 DNS（通常为 /etc/resolv.conf）。')
+if meta.get('managed',{}).get('xray'): print('  Xray      默认 DNS 已改为 localhost，保留域名专用 DNS。\n            EnableDNS 和 DNSType 已恢复为设置前的值。')
 for warning in route_warnings: print('警告：'+warning,file=sys.stderr)
-print('原始 DNS 源文件未覆盖；停用后管理文件继续被 Core 引用，但默认解析器已切换为系统解析器，以避免重新启用原自定义上游。')
+print('  原始 DNS 文件未覆盖。内核仍引用管理文件，\n  默认使用系统解析器，避免重新启用原自定义上游。')
 PY_DNS_DISABLE
     then
         if ! restore_arinode_transaction "$txn_dir" "$CONFIG" "$DNS_CONFIG" "$XRAY_DNS_CONFIG" "$DNS_META"; then
@@ -4079,15 +4162,20 @@ dns_menu() {
     check_config_paths && arinode_config_state || { red "请先检查配置路径或配置结构。"; return 1; }
     while true; do
         echo
-        blue "========== 自定义 DNS 解锁 IP 管理 =========="
+        ui_heading "自定义 DNS 解锁 IP"
         dns_status || true
         echo
-        echo "1. 设置 / 修改 DNS 解锁 IP（自动识别 Sing-box / Xray）"
-        echo "2. 停用自定义 DNS（切换为系统 DNS /etc/resolv.conf）"
-        echo "说明：只修改实际使用内核的 DNS 字段；不会修改另一内核或其他节点参数。"
-        echo "Xray 注意：设置时若 Xboard 节点存在 action=dns 路由，脚本将拒绝覆盖；停用时会恢复脚本配置并提示仍生效的面板 DNS 路由。"
-        echo "0. 返回主菜单"
-        read -e -r -p "请选择 [0-2]： " choice || return 1
+        ui_note 36 "说明" "仅显示本地配置，未验证实际 DNS 流量。" \
+                         "只修改在用内核的 DNS，其他参数不变。" \
+                         "设置时按面板配置识别 XHTTP 节点的内核。"
+        ui_note 33 "Xray" "若面板的 action=dns 路由设有匹配条件，" \
+                         "设置时会拒绝覆盖，停用时会提示该路由。"
+        echo
+        ui_item 1 "设置或修改 DNS 解锁 IP（自动识别内核）"
+        ui_item 2 "停用并切换到系统 DNS（/etc/resolv.conf）"
+        ui_item 0 "返回主菜单"
+        echo
+        read -e -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) dns_apply || red "DNS 设置失败。"; pause ;;
             2) dns_disable || red "停用 DNS 失败。"; pause ;;
@@ -4180,9 +4268,9 @@ status_node() {
     systemctl status "$SERVICE" --no-pager || rc=$?
     echo
     if command -v systemctl >/dev/null 2>&1; then
-        printf '开机启动：'
+        printf '  开机启动  '
         systemctl is-enabled "$SERVICE" 2>/dev/null || true
-        printf '运行状态：'
+        printf '  运行状态  '
         systemctl is-active "$SERVICE" 2>/dev/null || true
     fi
     if ((rc==3)); then yellow "服务未运行。"; return 0; fi
@@ -4190,7 +4278,7 @@ status_node() {
 }
 logs_node() {
     require_arinode || return 1
-    echo "按 Ctrl+C 退出实时日志。"
+    ui_note 36 "日志" "按 Ctrl+C 退出实时日志。"
     local rc=0 interrupted=0
     trap 'interrupted=1' INT
     "$ANCTL_BIN" log || rc=$?
@@ -4228,9 +4316,10 @@ _backup_all() (
         }
     green "备份完成并通过校验："
     echo "$archive"
-    echo "备份内容：/etc/arinode/ 下的 config.json、节点配置、证书、面板缓存及其他 AriNode 配置文件。"
+    ui_note 36 "内容" "备份 /etc/arinode/ 下的配置文件、证书和面板缓存，" \
+                     "包括 config.json 和各节点配置。"
 
-    echo "备份位置：$BACKUP_DIR/"
+    ui_field "备份位置" "$BACKUP_DIR/"
 )
 
 edit_config() { ari_locked _edit_config "$@"; }
@@ -4298,7 +4387,7 @@ show_config() {
     require_arinode || return 1
     check_config_paths || return 1
     [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || { red "配置文件不存在或为符号链接。"; return 1; }
-    yellow "配置文件包含 Xboard Token、API Key 等敏感信息。"
+    ui_note 33 "注意" "配置中可能含有面板 Token 和 API 密钥。"
     confirm_yes "确认在终端显示完整明文配置？" || return 0
     cat "$CONFIG"
 }
@@ -4311,13 +4400,14 @@ version_upgrade_menu() {
     require_arinode || return 1
     while true; do
         echo
-        blue "========== 版本与升级管理 =========="
+        ui_heading "版本与升级管理"
         timeout --kill-after=3s 15s "$ANCTL_BIN" version 2>/dev/null || true
         echo
-        echo "1. 检查官方后端版本"
-        echo "2. 升级节点后端"
-        echo "0. 返回高级功能"
-        read -e -r -p "请选择 [0-2]： " choice || return 1
+        ui_item 1 "检查官方后端版本"
+        ui_item 2 "升级节点后端"
+        ui_item 0 "返回高级功能"
+        echo
+        read -e -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) check_upgrade || red "版本检查失败。"; pause ;;
             2) upgrade_arinode || red "升级失败。"; pause ;;
@@ -4388,8 +4478,8 @@ _upgrade_arinode() {
         return 1
     fi
     echo
-    yellow "AriNode 将通过官方 anctl 升级到最新正式版；本管理脚本不固定后端 Commit 或 Release。"
-    echo "升级前建议通过「备份与恢复管理」创建配置与证书备份。"
+    ui_note 36 "升级" "通过官方 anctl 升级至最新正式版，不锁定后端版本。"
+    ui_note 33 "建议" "升级前请先在「备份与恢复管理」中备份配置和证书。"
     confirm_yes "确认升级 AriNode？" || return 0
     local was_active txdir rc=0 tag current ctl oldline
     was_active="$(service_active_flag)" || return 1
@@ -4456,7 +4546,7 @@ _upgrade_arinode() {
 list_backups() {
     ensure_safe_directory "$BACKUP_DIR" || return 1
     if [[ ! -d "$BACKUP_DIR" ]]; then yellow "尚无备份目录。"; return 0; fi
-    echo "备份目录：$BACKUP_DIR"
+    ui_field "备份目录" "$BACKUP_DIR"
     local listing
     listing="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'arinode-backup-*.tar.gz' ! -name '*[[:cntrl:]]*' -printf '%TY-%Tm-%Td %TH:%TM  %s bytes  %p\n' | sort -r)" || return 1
     if [[ -n "$listing" ]]; then printf '%s\n' "$listing"; else yellow "尚无备份。"; fi
@@ -4482,11 +4572,11 @@ _restore_backup() {
     local i
     for ((i=${#candidates[@]}-1; i>=0; i--)); do archives+=("${candidates[i]}"); done
     ((${#archives[@]})) || { yellow "没有找到可用的备份。"; return 1; }
-    echo "可用备份（按时间倒序）："
+    ui_heading "可用备份（按时间倒序）"
     local i=1 name
-    for name in "${archives[@]}"; do printf ' %2d. %s\n' "$i" "$name"; ((i+=1)); done
+    for name in "${archives[@]}"; do ui_item "$i" "$name"; ((i+=1)); done
     local choice archive
-    read -r -p "请输入备份编号（输入 0 取消）： " choice || return 1
+    read -r -p "  请输入备份编号（输入 0 取消）： " choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入有效的数字编号。"; return 1; }
     choice=$((10#$choice))
     # 以独立返回码标记“用户主动取消”，避免上层菜单把取消误当作普通操作完成并再次 pause。
@@ -4564,7 +4654,7 @@ PY_TAR_CHECK
     check_local_references "$staged_config/config.json" "$staged_config" || { rm -rf -- "$restore_stage"; return 1; }
     local start_after_restore=no reply
     if (( ! was_active )); then
-        if ! read -e -r -p "是否立即启动节点使恢复配置生效？[y/N]： " reply; then
+        if ! read -e -r -p "  是否立即启动节点使恢复配置生效？[y/N]： " reply; then
             rm -rf -- "$restore_stage"; red "输入中断，未恢复备份。"; return 1
         fi
         case "$reply" in
@@ -4716,12 +4806,12 @@ decimal_range() {
 dsom_diagnose() {
     require_arinode || return 1
     local host port attempts timeout
-    read -e -r -p "请输入你有权诊断的 SOCKS5 网关主机名或 IP：" host || return 1
+    read -e -r -p "  请输入你有权诊断的 SOCKS5 网关主机名或 IP：" host || return 1
     [[ -n "$host" ]] || { red "主机不能为空。"; return 1; }
-    read -e -r -p "请输入网关 TCP 端口：" port || return 1
+    read -e -r -p "  请输入网关 TCP 端口：" port || return 1
     port="$(decimal_range "$port" 1 65535)" || { red "端口无效。"; return 1; }
-    read -e -r -p "TCP 检测次数 [10]：" attempts || return 1; attempts="${attempts:-10}"
-    read -e -r -p "单次超时秒数 [5]：" timeout || return 1; timeout="${timeout:-5}"
+    read -e -r -p "  TCP 检测次数 [10]：" attempts || return 1; attempts="${attempts:-10}"
+    read -e -r -p "  单次超时秒数 [5]：" timeout || return 1; timeout="${timeout:-5}"
     attempts="$(decimal_range "$attempts" 1 50)" || { red "检测次数必须为 1–50。"; return 1; }
     timeout="$(decimal_range "$timeout" 1 30)" || { red "超时必须为 1–30 秒。"; return 1; }
     yellow "最多约 $((attempts*(timeout+1))) 秒（另含 DNS 查询时间），可按 Ctrl+C 取消。"
@@ -4734,12 +4824,13 @@ backup_menu() {
     local sub restore_rc
     while true; do
         echo
-        blue "========== 备份与恢复管理 =========="
-        echo "1. 创建配置与证书备份"
-        echo "2. 查看已有备份"
-        echo "3. 恢复配置与证书备份"
-        echo "0. 返回高级功能"
-        read -r -p "请选择 [0-3]： " sub || return 1
+        ui_heading "备份与恢复管理"
+        ui_item 1 "创建配置与证书备份"
+        ui_item 2 "查看已有备份"
+        ui_item 3 "恢复配置与证书备份"
+        ui_item 0 "返回高级功能"
+        echo
+        read -r -p "  请选择 [0-3]： " sub || return 1
         case "$sub" in
             1) backup_all || red "备份失败。"; pause ;;
             2) list_backups || red "备份列表读取失败。"; pause ;;
@@ -4765,12 +4856,15 @@ dsom_menu() {
     require_arinode || return 1
     while true; do
         echo
-        blue "========== DSOM 动态 SOCKS5 状态与诊断 =========="
-        echo "1. 查看 DSOM 动态 SOCKS5 运行状态"
-        echo "2. 诊断指定 SOCKS5 网关连通性"
-        echo "0. 返回高级功能"
-        echo "说明：此处提供运行状态查询和 TCP 网关连通性诊断，不创建或修改 SOCKS5 出站。"
-        read -r -p "请选择 [0-2]： " sub || return 1
+        ui_heading "DSOM 动态 SOCKS5 诊断"
+        ui_note 36 "说明" "仅查询状态和测试 TCP 连通性。" \
+                         "不会创建或修改 SOCKS5 出站。"
+        echo
+        ui_item 1 "查看 DSOM 运行状态"
+        ui_item 2 "测试指定 SOCKS5 网关的连通性"
+        ui_item 0 "返回高级功能"
+        echo
+        read -r -p "  请选择 [0-2]： " sub || return 1
         case "$sub" in
             1) dsom_status || red "DSOM 状态读取失败。"; pause ;;
             2) dsom_diagnose || red "DSOM 诊断失败。"; pause ;;
@@ -4784,13 +4878,14 @@ advanced_menu() {
     local choice
     while true; do
         echo
-        blue "================ 节点管理高级功能 ================"
-        echo "1. 版本与升级管理"
-        echo "2. 备份与恢复管理"
-        echo "3. 协议 / TLS 检查与证书管理"
-        echo "4. DSOM 动态 SOCKS5 状态 / 连通性诊断"
-        echo "0. 返回主菜单"
-        read -r -p "请选择 [0-4]： " choice || return 1
+        ui_heading "高级功能"
+        ui_item 1 "版本与升级管理"
+        ui_item 2 "备份与恢复管理"
+        ui_item 3 "协议 / TLS 检查与证书管理"
+        ui_item 4 "DSOM 动态 SOCKS5 状态与诊断"
+        ui_item 0 "返回主菜单"
+        echo
+        read -r -p "  请选择 [0-4]： " choice || return 1
         case "$choice" in
             1) version_upgrade_menu || return $? ;;
             2) backup_menu || return $? ;;
@@ -4806,12 +4901,13 @@ advanced_menu() {
 uninstall_arinode() { ari_locked _uninstall_arinode "$@"; }
 _uninstall_arinode() {
     echo
-    red "========== 卸载 AriNode =========="
-    echo "将停止并禁用 AriNode 服务，删除 AriNode 主程序、anctl、systemd 服务文件及 ari-node 管理命令。"
-    echo "保留配置/证书目录：$CONFIG_DIR"
-    echo "保留备份目录：$BACKUP_DIR"
+    ui_heading "卸载 AriNode" 31 >&2
+    ui_note 33 "移除" "停止并禁用 AriNode 服务，删除主程序、anctl、" \
+                     "systemd 服务文件和 ari-node 管理命令。"
+    ui_note 36 "保留" "配置和证书  $CONFIG_DIR" \
+                     "备份目录    $BACKUP_DIR"
     echo
-    read -e -r -p "确认卸载请输入大写 YES： " confirm || return 1
+    read -e -r -p "  确认卸载请输入大写 YES： " confirm || return 1
     [[ "$confirm" == "YES" ]] || { yellow "已取消卸载。"; return 2; }
     check_manager_config_file "$MANAGER_CONFIG" || return 1
     if [[ -e "$MANAGER_BIN" || -L "$MANAGER_BIN" ]]; then
@@ -4864,52 +4960,40 @@ _uninstall_arinode() {
         rm -f -- "$LEGACY_MANAGER_BIN" || yellow "旧管理别名删除失败，请核对文件权限。"
     fi
     green "AriNode 程序、服务文件及 ari-node 管理命令已卸载。"
-    echo "配置和证书仍保留：$CONFIG_DIR"
-    echo "备份仍保留：$BACKUP_DIR"
+    ui_note 36 "保留" "配置和证书  $CONFIG_DIR" \
+                     "备份目录    $BACKUP_DIR"
 }
 
 # -------------------- 菜单 --------------------
 show_menu() {
-    clear 2>/dev/null || true
-    echo
-    blue "=================================================="
-    blue "                 AriNode 节点管理工具 3.0"
-    blue "=================================================="
-    echo "程序目录：$BIN_DIR"
-    echo "配置文件：$CONFIG"
-    echo "备份目录：$BACKUP_DIR"
+    if [[ -t 1 && ${TERM:-} != dumb ]]; then clear 2>/dev/null || true; fi
+    ui_text '1;36' "  ──  AriNode 节点管理工具 3.0  ──"
+    printf '\n'
+    ui_field "程序目录" "$BIN_DIR"
+    ui_field "配置文件" "$CONFIG"
+    ui_field "备份目录" "$BACKUP_DIR"
     local cfg_rc=0
     arinode_config_state >/dev/null 2>&1 || cfg_rc=$?
     local overview
     overview="$(timeout --kill-after=1s 3s systemctl show "$SERVICE" -p LoadState -p ActiveState 2>/dev/null)" || overview=""
     if [[ -z "$overview" ]]; then
-        yellow "安装及服务状态：无法查询 systemd"
+        ui_field "安装状态" "无法查询 systemd，服务状态未知" 33
     elif [[ -x "$ARINODE_BIN" && -x "$ANCTL_BIN" && "$overview" == *LoadState=loaded* ]] &&
          safe_regular "$ARINODE_BIN" && safe_regular "$ANCTL_BIN"; then
-        if ((cfg_rc==0)); then green "安装状态：已安装 / 已配置"
-        elif ((cfg_rc==1)); then yellow "安装状态：已安装 / 待初始化"
-        else red "安装状态：已安装 / 配置异常"; fi
-        printf '服务状态：'
+        if ((cfg_rc==0)); then ui_field "安装状态" "已安装 / 已配置" 32
+        elif ((cfg_rc==1)); then ui_field "安装状态" "已安装 / 待初始化" 33
+        else ui_field "安装状态" "已安装 / 配置异常" 31 >&2; fi
+        printf '  服务状态  '
         if [[ "$overview" == *ActiveState=active* ]]; then green "运行中"; else yellow "未运行"; fi
-        printf '后端版本：'; timeout --kill-after=1s 3s "$ANCTL_BIN" version 2>/dev/null || echo "未知"
+        local version_text
+        version_text="$(timeout --kill-after=1s 3s "$ANCTL_BIN" version 2>/dev/null || echo "未知")"
+        # 把版本号后面的英文说明另起一行，保留完整的版本输出。
+        ui_field "后端版本" "${version_text/ (/$'\n            ('}"
     else
-        yellow "安装状态：未完整安装"
-        if ((cfg_rc==2)); then red "配置状态：config.json 格式或结构异常"; fi
+        ui_field "安装状态" "未完整安装" 33
+        if ((cfg_rc==2)); then ui_field "配置状态" "config.json 格式或结构异常" 31 >&2; fi
     fi
-    echo
-    echo " 1. 安装 / 初始化节点"
-    echo " 2. 启动节点"
-    echo " 3. 停止节点"
-    echo " 4. 重启节点"
-    echo " 5. 查看运行状态"
-    echo " 6. 查看实时日志"
-    echo " 7. 查看节点配置"
-    echo " 8. 编辑节点配置"
-    echo " 9. 自定义 DNS 解锁 IP"
-    echo "10. 高级功能"
-    echo "11. 卸载 AriNode"
-    echo " 0. 退出"
-    echo
+    ui_main_items "AriNode"
 }
 
 main_menu() {
@@ -4919,7 +5003,7 @@ main_menu() {
     load_manager_config || exit 1
     while true; do
         show_menu
-        read -e -r -p "请输入操作编号 [0-11]： " choice || exit 0
+        read -e -r -p "  请输入操作编号 [0-11]： " choice || exit 0
         case "$choice" in
             1)
                 install_arinode || red "安装未完成，请检查上方输出。"
