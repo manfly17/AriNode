@@ -28,23 +28,10 @@ bash /root/sys-clean.sh
 
 ``` bash
 curl -fsSL https://raw.githubusercontent.com/manfly17/AriNode/refs/heads/main/AriNode-3.0.sh \
-  -o /root/AriNode.sh &&
-chmod 755 /root/AriNode.sh &&
-bash /root/AriNode.sh install
-```
-
-#### 清理旧版软链接（可选）
-
-如果之前创建过 /usr/local/bin/arinode 或 /usr/local/bin/xbnode 软链接，可执行以下命令清理。只删除软链接，不会删除普通文件。
-
-``` bash
-for f in /usr/local/bin/arinode /usr/local/bin/xbnode; do
-  if [ -L "$f" ]; then
-    rm -- "$f" && echo "已删除软链接：$f"
-  else
-    echo "跳过（不是软链接）：$f"
-  fi
-done
+  -o /root/AriNode.sh && \
+chmod +x /root/AriNode.sh && \
+ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
+/root/AriNode.sh install
 ```
 
 #### 再次运行
