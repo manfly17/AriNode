@@ -27,7 +27,7 @@ bash /root/sys-clean.sh
 #### 下载与安装
 
 ``` bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/AriNode/refs/heads/main/AriNode-2.3.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/AriNode/refs/heads/main/AriNode-3.0.sh \
   -o /root/AriNode.sh && \
 chmod +x /root/AriNode.sh && \
 ln -sfn /root/AriNode.sh /usr/local/bin/ari-node && \
