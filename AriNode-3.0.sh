@@ -54,11 +54,10 @@ ui_field() {
     printf '\n'
 }
 ui_item() {
-    local number tone="${3:-1;36}"
-    if [[ "$1" == 0 ]]; then tone=1; fi
+    local number
     printf -v number '  %2s.' "$1"
-    ui_text "$tone" "$number"
-    printf '  %s\n' "$2"
+    ui_text '1;97' "$number"
+    printf '%s\n' "$2"
 }
 # 两个汉字或四个英文字符的标签，续行与正文对齐。
 ui_note() {
@@ -80,7 +79,6 @@ ui_main_items() {
     ui_item 4 "重启节点"
     ui_item 5 "查看运行状态"
     ui_item 6 "查看实时日志"
-    echo
     ui_item 7 "查看节点配置"
     ui_item 8 "编辑节点配置"
     ui_item 9 "自定义 DNS 解锁 IP"
@@ -377,7 +375,7 @@ def ui_tint(text, code):
     return str(text)
 
 def ui_item(number, label):
-    print("  " + ui_tint(f"{number:>2}.", "1;36" if number else "1") + "  " + label)
+    print("  " + ui_tint(f"{number:>2}.", "1;97") + label)
 
 def ui_heading(label):
     print(ui_tint("  " + label, "1;36"))
@@ -1199,12 +1197,26 @@ def check_lego_dns(provider,values):
     if provider=='alidns' and any(k not in values and k+'_FILE' not in values for k in ('ALICLOUD_ACCESS_KEY_ID','ALICLOUD_ACCESS_KEY_SECRET')):
         raise ValueError("AliDNS 缺少 AccessKey ID 或 Secret")
 
+def ui_transport(protocol, data, transport):
+    # 仅格式化向导文案。原生 UDP 协议不依赖面板的 network 字段。
+    if protocol in ("tuic", "hysteria"):
+        return "UDP"
+    if protocol == "shadowsocks":
+        return "TCP / UDP"
+    if protocol == "mieru":
+        name = (data.get("transport") or "tcp").lower()
+        return {"tcp": "TCP", "udp": "UDP"}.get(name, "未知")
+    if protocol == "anytls" or transport == "tcp":
+        return "TCP"
+    return transport or "面板默认"
+
+
 def configure_one(node, data, info, cfg):
     node_id = int(node_field(node, 'NodeID', '?') or 0)
     protocol, label, need, server_name, verify_name, allow_insecure, panel_cert, panel_mode, transport, effective_core = info
     options = node_options(node)
     print(ui_tint(f'\n  节点 {node_id}  {label}', '1;36'))
-    print(f'  传输方式  {transport or "面板默认"}')
+    print(f'  传输方式  {ui_transport(protocol, data, transport)}')
     print('  TLS 证书  ' + ('需要' if need else '无需普通证书'))
     core_changed = False
     if effective_core != _resolve_node_core(node, cfg):
@@ -1306,11 +1318,14 @@ def configure_one(node, data, info, cfg):
         choices = '0-4'
     ui_heading("证书方式")
     ui_item(1, "HTTP-01 自动申请")
-    print(ui_tint("       域名须指向本机，公网 TCP 80 可达且空闲。", "36"))
-    ui_item(2, "DNS-01 自动申请")
-    print(ui_tint("       需要 DNS 服务商的 API 凭据，无需开放 80 端口。", "36"))
-    ui_item(3, "自签名证书（客户端需允许或信任自签）")
+    print(ui_tint("     域名须指向本机，公网 TCP 80 须能访问验证服务。", "36"))
+    ui_item(2, "DNS-01 自动申请（Cloudflare / AliDNS 等）")
+    print(ui_tint("     需提供 DNS 服务商的 API 凭据，无需开放 80 端口。", "36"))
+    ui_item(3, "自签名证书")
+    print(ui_tint("     Xboard 的 VMess 订阅需受信任证书，请选 1、2 或 4。" if protocol == "vmess" else
+                  "     严格校验时，客户端须事先信任该证书。", "36"))
     ui_item(4, "使用已有证书和私钥文件")
+    print(ui_tint("     请填写配套证书和私钥的绝对路径。", "36"))
     if allow_insecure:
         ui_item(0, "保留 auto，由 AriNode 自动自签")
     while True:
@@ -4396,12 +4411,14 @@ show_config() {
 
 
 version_upgrade_menu() {
-    local choice
+    local choice version_text
     require_arinode || return 1
     while true; do
         echo
         ui_heading "版本与升级管理"
-        timeout --kill-after=3s 15s "$ANCTL_BIN" version 2>/dev/null || true
+        version_text="$(timeout --kill-after=3s 15s "$ANCTL_BIN" version 2>/dev/null)" || version_text=""
+        version_text="${version_text:-未知}"
+        printf '  %s\n' "${version_text/ (/$'\n  ('}"
         echo
         ui_item 1 "检查官方后端版本"
         ui_item 2 "升级节点后端"
@@ -4967,8 +4984,10 @@ _uninstall_arinode() {
 # -------------------- 菜单 --------------------
 show_menu() {
     if [[ -t 1 && ${TERM:-} != dumb ]]; then clear 2>/dev/null || true; fi
-    ui_text '1;36' "  ──  AriNode 节点管理工具 3.0  ──"
+    blue '================================================='
+    ui_text '1;36' "             AriNode 节点管理面板3.0"
     printf '\n'
+    blue '================================================='
     ui_field "程序目录" "$BIN_DIR"
     ui_field "配置文件" "$CONFIG"
     ui_field "备份目录" "$BACKUP_DIR"
@@ -4986,9 +5005,13 @@ show_menu() {
         printf '  服务状态  '
         if [[ "$overview" == *ActiveState=active* ]]; then green "运行中"; else yellow "未运行"; fi
         local version_text
-        version_text="$(timeout --kill-after=1s 3s "$ANCTL_BIN" version 2>/dev/null || echo "未知")"
-        # 把版本号后面的英文说明另起一行，保留完整的版本输出。
-        ui_field "后端版本" "${version_text/ (/$'\n            ('}"
+        # 主菜单只显示版本号，完整说明保留在“版本与升级管理”。
+        if version_text="$(timeout --kill-after=1s 3s "$ANCTL_BIN" version 2>/dev/null)" &&
+           [[ "$version_text" =~ ^AriNode[[:space:]]+([^[:space:]]+) ]]; then
+            ui_field "后端版本" "${BASH_REMATCH[1]}"
+        else
+            ui_field "后端版本" "未知"
+        fi
     else
         ui_field "安装状态" "未完整安装" 33
         if ((cfg_rc==2)); then ui_field "配置状态" "config.json 格式或结构异常" 31 >&2; fi
