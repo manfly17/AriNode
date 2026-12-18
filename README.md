@@ -30,8 +30,6 @@ bash -n /root/fix-time.sh && \
 bash /root/fix-time.sh
 ```
 
-## 功能与命令参数
-
 | 功能 | 命令 |
 | :--- | :--- |
 | 打开菜单 | `bash /root/fix-time.sh` |
