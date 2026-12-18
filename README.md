@@ -19,6 +19,7 @@ bash /root/sys-clean.sh
 ### 时间校对工具
 
 ```bash
+rm -f /root/fix-time.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh \
   -o /root/fix-time.sh && \
 sed -i 's/\r$//' /root/fix-time.sh && \
