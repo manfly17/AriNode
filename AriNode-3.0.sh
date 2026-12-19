@@ -217,6 +217,15 @@ save_manager_config() {
 check_managed_unit() {
     local state fragment dropins execstart user
     state="$(systemctl show "$SERVICE" -p LoadState --value)" || return 1
+    # 安装前允许服务尚不存在，菜单中的服务操作必须有可用的单元。
+    if [[ ${1:-} == required ]]; then
+        case "$state" in
+            loaded) ;;
+            not-found) red "失败原因：未找到 AriNode 服务"; return 1 ;;
+            masked) red "失败原因：AriNode 服务已被屏蔽"; return 1 ;;
+            *) red "失败原因：systemd 无法加载 AriNode 服务定义"; return 1 ;;
+        esac
+    fi
     [[ "$state" == not-found ]] && return 0
     fragment="$(systemctl show "$SERVICE" -p FragmentPath --value)" || return 1
     dropins="$(systemctl show "$SERVICE" -p DropInPaths --value)" || return 1
@@ -2874,7 +2883,11 @@ ari_locked() (
     flock -n 9 || { red "其他 AriNode 管理操作正在运行，请稍后再试。"; return 1; }
     case "$1" in
         _uninstall_arinode) ;;
-        _service_action) check_managed_unit && official_upgrade_lock || return 1; [[ "${2:-}" == stop ]] || check_config_paths || return 1 ;;
+        _service_action)
+            check_managed_unit required && official_upgrade_lock || return 1
+            if [[ "${2:-}" != stop ]]; then
+                require_command python3 && check_config_paths || return 1
+            fi ;;
         _dns_apply|_dns_disable|_cert_manager|_edit_config|_restore_backup) check_managed_unit && check_config_paths && official_upgrade_lock || return 1 ;;
         *) check_config_paths || return 1 ;;
     esac
@@ -3021,7 +3034,7 @@ restore_arinode_transaction() {
 
 check_node_readiness() {
     timeout --kill-after=1s 5s python3 -I - "$CONFIG" "$1" <<'PY_READY'
-import json,sys,urllib.request,pathlib
+import json,sys,urllib.request,urllib.error,pathlib
 try:
     cfg=json.loads(pathlib.Path(sys.argv[1]).read_text())
     pid=int(sys.argv[2])
@@ -3054,14 +3067,18 @@ try:
             source=(panelmap.get(n.get('Panel'),{}) if n.get('Panel') else api)
             host=source.get('ApiHost',source.get('APIHost'))
             wanted.add(ident(host,api.get('NodeType'),api['NodeID']))
-    if data.get('service')!='AriNode' or not isinstance(nodes,list): raise ValueError('unexpected status')
+    if data.get('service')!='AriNode' or not isinstance(nodes,list): raise SystemExit(21)
     if expected:
         actual={ident(n.get('panel'),n.get('type'),n.get('id')) for n in nodes if n.get('state')=='running'}
-        if len(nodes)<expected or not wanted.issubset(actual) or any(n.get('state')!='running' for n in nodes): raise ValueError('nodes not ready')
+        if len(nodes)<expected or not wanted.issubset(actual) or any(n.get('state')!='running' for n in nodes): raise SystemExit(22)
     elif not (cfg.get('AllowEmpty') is True or cfg.get('Machines') or any(n.get('ApiConfig',n).get('MachineID') for n in bindings)): raise ValueError('no configured nodes')
-    elif any(n.get('state')!='running' for n in nodes): raise ValueError('nodes not ready')
-    if data.get('status') not in ('running','waiting') or (expected and data.get('status')!='running'): raise ValueError('degraded')
+    elif any(n.get('state')!='running' for n in nodes): raise SystemExit(22)
+    if data.get('status') not in ('running','waiting') or (expected and data.get('status')!='running'): raise SystemExit(23)
     if not nodes: print('状态 API 可用，当前等待机器发现/空节点；未验证实际节点流量。')
+except urllib.error.HTTPError as exc:
+    raise SystemExit(24 if exc.code in (401,403) else 25)
+except (urllib.error.URLError, TimeoutError, ConnectionError):
+    raise SystemExit(25)
 except Exception:
     raise SystemExit(1)
 PY_READY
@@ -3069,17 +3086,28 @@ PY_READY
 
 wait_service_stable() {
     local state previous="" stable=0 attempt deadline=$((SECONDS+180))
+    local pid ready_rc=0
     for ((attempt=0; attempt<45 && SECONDS<deadline; attempt++)); do
         state="$(systemctl show "$SERVICE" -p ActiveState -p SubState -p MainPID -p NRestarts 2>/dev/null)" || state=""
         if grep -qx 'ActiveState=active' <<< "$state" && grep -qx 'SubState=running' <<< "$state" && grep -Eq '^MainPID=[1-9][0-9]*$' <<< "$state"; then
             if [[ "$state" == "$previous" ]]; then stable=$((stable+1)); else stable=1; fi
-            if ((stable>=4)) && check_node_readiness "$(sed -n 's/^MainPID=//p' <<< "$state")"; then return 0; fi
+            if ((stable>=4)); then
+                pid="$(sed -n 's/^MainPID=//p' <<< "$state")"
+                # 重启前处于运行状态时，旧进程通过健康检查也不能算作重启成功。
+                if [[ "$pid" == "${1:-}" ]]; then return 26; fi
+                if check_node_readiness "$pid"; then return 0; else ready_rc=$?; fi
+            fi
         else
             stable=0
         fi
         previous="$state"
         sleep 1
     done
+    # 仅独立启动和重启需要细分失败原因，其他调用保留原有提示和返回值。
+    if (($#)); then
+        if ((stable>=4 && ready_rc!=0)); then return "$ready_rc"; fi
+        return 1
+    fi
     red "AriNode 进程或节点未通过状态 API 核验。请检查本机回环状态 API、监听端口占用、证书及面板同步。"
     return 1
 }
@@ -4263,21 +4291,193 @@ PY_RESTORE_REFS
 start_node()    { ari_locked _service_action start; }
 stop_node()     { ari_locked _service_action stop; }
 restart_node()  { ari_locked _service_action restart; }
-_service_action() {
-    local was_active
-    if [[ "$1" == stop ]]; then
-        systemctl stop "$SERVICE" && service_stopped
-        return $?
+
+# 只显示可确认的错误类别，不将配置内容、凭据、原始日志或终端控制符回显到菜单。
+service_preflight() {
+    local detail rc reason
+    if [[ ! -f "$ARINODE_BIN" ]]; then reason="AriNode 主程序不存在"
+    elif [[ ! -f "$ANCTL_BIN" ]]; then reason="anctl 管理程序不存在"
+    elif [[ ! -x "$ARINODE_BIN" || ! -x "$ANCTL_BIN" ]]; then reason="AriNode 或 anctl 缺少执行权限"
+    elif ! detail="$(check_backend_version 2>&1)"; then
+        case "$detail" in
+            *版本不一致*) reason="AriNode 主程序与 anctl 版本不一致" ;;
+            *权限异常*) reason="程序路径或权限异常" ;;
+            *) reason="无法核验 AriNode 或 anctl 版本" ;;
+        esac
+    elif [[ ! -f "$CONFIG" ]]; then reason="配置文件不存在"
+    elif detail="$(arinode_config_state 2>&1)"; then
+        if detail="$(check_local_references "$CONFIG" "$CONFIG_DIR" 2>&1)"; then return 0; fi
+        case "$detail" in
+            缺少引用文件*|引用的外部文件不存在*) reason="配置引用的文件不存在" ;;
+            文件证书不在有效期内*) reason="证书不在有效期内" ;;
+            文件证书\ SAN*) reason="证书与配置的域名或 IP 不匹配" ;;
+            本地证书或私钥路径缺失*) reason="本地证书或私钥路径缺失" ;;
+            *) reason="证书、私钥或引用文件校验失败" ;;
+        esac
+    else
+        rc=$?
+        case "$rc:$detail" in
+            1:*) reason="节点配置为空或尚未初始化" ;;
+            2:config.json\ 解析失败*) reason="配置文件格式错误" ;;
+            2:*凭据*) reason="面板凭据未填写或无效" ;;
+            2:面板地址格式异常*) reason="面板地址格式错误" ;;
+            2:节点类型*) reason="节点类型无效" ;;
+            *) reason="节点配置结构或参数无效" ;;
+        esac
     fi
-    check_backend_version && arinode_config_state || { red "程序或配置未通过校验，未改变服务状态。"; return 1; }
-    check_local_references "$CONFIG" "$CONFIG_DIR" || return 1
-    was_active="$(service_active_flag)" || return 1
-    if systemctl "$1" "$SERVICE" && wait_service_stable; then return 0; fi
-    if [[ "$was_active" == 0 ]]; then
-        systemctl stop "$SERVICE" && service_stopped || red "无法恢复原停止状态。"
-    fi
+    red "失败原因：$reason"
     return 1
 }
+
+# 仅查询本次操作开始后的 AriNode 错误。逐行匹配，避免把无关警告当成故障原因。
+service_log_reason() {
+    local since="$1" line reason=""
+    [[ "$since" =~ ^[0-9]+[.][0-9]+$ ]] && command -v journalctl >/dev/null 2>&1 || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            *'Start local status API failed'*|*'Node unavailable; other nodes remain running'*|\
+            *'Start core failed'*|*'new core failed'*|*'Run nodes failed'*|*'Load config file failed'*|\
+            *'level=fatal'*|*'level=panic'*) ;;
+            *) continue ;;
+        esac
+        case "$line" in
+            *'Start local status API failed'*'address already in use'*) reason="本地状态接口端口已被占用" ;;
+            *'address already in use'*) reason="监听端口已被占用" ;;
+            *'permission denied'*) reason="服务运行权限不足" ;;
+            *'no space left on device'*) reason="磁盘空间或可用文件节点不足" ;;
+            *'too many open files'*) reason="打开的文件数已达系统限制" ;;
+            *'no such host'*) reason="域名解析失败" ;;
+            *'network is unreachable'*) reason="目标网络不可达" ;;
+            *'connection refused'*) reason="连接被目标服务拒绝" ;;
+            *'i/o timeout'*) reason="网络或 I/O 操作超时" ;;
+            *'Load config file failed'*) reason="AriNode 加载配置文件失败" ;;
+            *'Start local status API failed'*) reason="本地状态接口启动失败" ;;
+            *'new core failed'*|*'Start core failed'*) reason="节点内核初始化或启动失败" ;;
+        esac
+    done < <(timeout --kill-after=1s 3s journalctl "_SYSTEMD_UNIT=$SERVICE" --since="@$since" \
+                --no-pager -o cat -n 60 2>/dev/null)
+    [[ -n "$reason" ]] || return 1
+    printf '%s\n' "$reason"
+}
+
+service_failure_reason() {
+    local action="$1" cmd_rc="$2" detail="$3" ready_rc="$4" since="$5" state label
+    case "$action" in start) label=启动 ;; stop) label=停止 ;; restart) label=重启 ;; esac
+    case "$detail" in
+        *'not found'*|*'not loaded'*) echo "未找到 AriNode 服务"; return ;;
+        *'is masked'*) echo "AriNode 服务已被屏蔽"; return ;;
+        *'Permission denied'*|*'Access denied'*|*'authentication is required'*) echo "服务管理权限不足"; return ;;
+        *'Failed to connect to bus'*|*'not been booted with systemd'*) echo "无法连接 systemd"; return ;;
+    esac
+    if ((cmd_rc==124)); then echo "服务${label}超时"; return; fi
+    # systemctl 命令失败时，旧进程仍可能处于 active，不能据此反推操作成功。
+    if ((cmd_rc!=0)) && [[ "$detail" != *'Job for '* && "$detail" != *'timed out'* ]]; then
+        echo "systemctl 执行失败（返回码 $cmd_rc）"; return
+    fi
+    case "$ready_rc" in
+        21) echo "本地状态接口返回的数据异常"; return ;;
+        24) echo "本地状态接口认证失败"; return ;;
+        26) echo "重启后主进程未更换"; return ;;
+    esac
+    if [[ "$action" != stop ]] && service_log_reason "$since"; then return 0; fi
+    state="$(systemctl show "$SERVICE" -p ActiveState -p SubState -p Result -p ExecMainStatus 2>/dev/null)" || {
+        echo "无法查询 systemd 服务状态"; return
+    }
+    case "$state" in
+        *Result=timeout*) echo "服务${label}超时"; return ;;
+        *Result=oom-kill*) echo "服务进程因内存不足被终止"; return ;;
+        *Result=resources*) echo "系统资源不足或资源分配失败"; return ;;
+        *Result=start-limit-hit*) echo "服务启动过于频繁，已达到 systemd 限制"; return ;;
+        *Result=signal*|*Result=core-dump*) echo "AriNode 进程被信号终止"; return ;;
+        *Result=exit-code*)
+            if grep -qx 'ExecMainStatus=203' <<< "$state"; then echo "systemd 无法执行 AriNode 主程序"
+            else echo "AriNode 进程异常退出"; fi
+            return ;;
+    esac
+    if [[ "$detail" == *'timed out'* ]]; then echo "服务${label}超时"; return; fi
+    if [[ "$action" == stop ]]; then
+        case "$state" in
+            *ActiveState=failed*) echo "服务停止后仍处于失败状态" ;;
+            *ActiveState=active*|*ActiveState=deactivating*) echo "服务尚未完全停止" ;;
+            *) echo "未能确认服务已停止" ;;
+        esac
+        return
+    fi
+    case "$ready_rc" in
+        22) echo "等待节点就绪超时" ;;
+        23) echo "本地状态接口报告服务未就绪" ;;
+        25) echo "本地状态接口请求失败" ;;
+        124) echo "本地状态接口检查超时" ;;
+        *)
+            case "$state" in
+                *SubState=auto-restart*) echo "AriNode 进程退出后正在自动重启" ;;
+                *ActiveState=failed*|*ActiveState=inactive*) echo "AriNode 服务未能持续运行" ;;
+                *ActiveState=activating*) echo "服务启动超时" ;;
+                *) echo "未能确认进程稳定或节点就绪" ;;
+            esac ;;
+    esac
+}
+
+_service_action() {
+    local action="$1" was_active="" old_pid="" since detail reason state cmd_rc=0 ready_rc=0
+    if [[ "$action" != stop ]]; then
+        service_preflight || return 1
+        was_active="$(service_active_flag 2>/dev/null)" || {
+            red "失败原因：无法确认操作前的服务状态"; return 1
+        }
+        if [[ "$action" == restart && "$was_active" == 1 ]]; then
+            old_pid="$(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)" &&
+                [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { red "失败原因：无法确认重启前的主进程"; return 1; }
+        fi
+    fi
+    since="${EPOCHREALTIME:-}"
+    detail="$(LC_ALL=C systemctl "$action" "$SERVICE" 2>&1)" || cmd_rc=$?
+    if ((cmd_rc==0)); then
+        if [[ "$action" == stop ]]; then
+            # 回滚时 failed 表示进程不在运行，但手动停止必须确认 inactive。
+            state="$(systemctl show "$SERVICE" -p ActiveState --value 2>/dev/null)" || {
+                red "失败原因：无法确认服务是否已停止"; return 1
+            }
+            if [[ "$state" == inactive ]]; then return 0; fi
+        elif wait_service_stable "$old_pid"; then return 0
+        else ready_rc=$?
+        fi
+    fi
+    # 先记录原因，避免回滚覆盖本次启动的 systemd 结果。
+    reason="$(service_failure_reason "$action" "$cmd_rc" "$detail" "$ready_rc" "$since")"
+    if [[ "$was_active" == 0 ]] && ! { systemctl stop "$SERVICE" && service_stopped; } >/dev/null 2>&1; then
+        reason+="，且未能恢复原停止状态"
+    fi
+    red "失败原因：$reason"
+    return 1
+}
+
+menu_service_action() {
+    local label="$1" detail reason
+    echo
+    if detail="$("$2" 2>&1)"; then
+        green "  ${label}成功！"
+    else
+        # 锁、服务定义及路径检查可能在 _service_action 之前退出。
+        case "$detail" in
+            失败原因：*) reason="${detail#失败原因：}"; reason="${reason%%$'\n'*}" ;;
+            *其他\ AriNode\ 管理操作正在运行*) reason="其他 AriNode 管理操作正在运行" ;;
+            *官方升级正在运行*) reason="AriNode 正在升级" ;;
+            *管理锁*|*升级锁*|*'.lock:'*) reason="无法安全获取管理锁或升级锁" ;;
+            *服务定义与管理脚本不匹配*) reason="服务定义与管理脚本不匹配" ;;
+            *配置路径异常*|*配置文件归属*|*目录必须由*|*不安全目录*|*独立挂载*) reason="配置路径、文件归属或权限异常" ;;
+            *缺少命令：python3*) reason="缺少运行依赖 python3" ;;
+            *缺少命令：flock*) reason="缺少运行依赖 flock" ;;
+            *'Failed to connect to bus'*|*'not been booted with systemd'*) reason="无法连接 systemd" ;;
+            *) reason="服务操作前的检查未通过" ;;
+        esac
+        red "  ${label}失败！"
+        # 仅给标签着色，原因正文使用终端默认前景色，兼容浅色和深色背景。
+        { printf '\n'; ui_text 33 "  失败原因："; printf '%s\n' "$reason"; } >&2
+    fi
+    pause
+}
+
 status_node() {
     local rc=0
     systemctl status "$SERVICE" --no-pager || rc=$?
@@ -5031,9 +5231,9 @@ main_menu() {
             1)
                 install_arinode || red "安装未完成，请检查上方输出。"
                 pause ;;
-            2) start_node || red "启动失败。"; pause ;;
-            3) stop_node || red "停止失败。"; pause ;;
-            4) restart_node || red "重启失败。"; pause ;;
+            2) menu_service_action 启动 start_node ;;
+            3) menu_service_action 停止 stop_node ;;
+            4) menu_service_action 重启 restart_node ;;
             5) status_node || red "状态查询失败。"; pause ;;
             6) logs_node || red "日志查看失败。"; pause ;;
             7) show_config || red "查看配置失败。"; pause ;;
